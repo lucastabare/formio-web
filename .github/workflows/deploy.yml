@@ -1,0 +1,179 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  docker-build-push:
+    name: Build y push de la imagen
+    runs-on: ubuntu-latest
+    needs: ci
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Nombre de la imagen
+        env:
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+        run: echo "IMAGEN=ghcr.io/$(printf '%s' "$GHCR_USERNAME" | tr '[:upper:]' '[:lower:]')/formio-web" >> "$GITHUB_ENV"
+
+      - name: Configurar Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login en GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USERNAME }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Build y push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGEN }}:${{ github.sha }}
+            ${{ env.IMAGEN }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy en el VPS
+    runs-on: ubuntu-latest
+    needs: docker-build-push
+    environment: production
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Copiar docker-compose.yml a /opt/formio-web
+        uses: appleboy/scp-action@v1.0.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          port: ${{ secrets.VPS_PORT }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: deploy/docker-compose.yml
+          target: /opt/formio-web
+          strip_components: 1
+
+      - name: Desplegar por SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          COMMIT: ${{ github.sha }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          FORMIO_API_KEY: ${{ secrets.FORMIO_API_KEY }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          port: ${{ secrets.VPS_PORT }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          envs: COMMIT,GHCR_USERNAME,GHCR_TOKEN,FORMIO_API_KEY,SESSION_SECRET
+          command_timeout: 10m
+          script: |
+            set -eu
+            DIR=/opt/formio-web
+            URL=http://127.0.0.1:3010/login
+            cd "$DIR"
+
+            if ! docker network inspect formio-net >/dev/null 2>&1; then
+              echo "DEPLOY_FALLO: no existe la red externa formio-net (la crea el deploy de formio-api)."
+              exit 1
+            fi
+
+            for NOMBRE in FORMIO_API_KEY SESSION_SECRET; do
+              eval "VALOR=\${$NOMBRE:-}"
+              if [ -z "$VALOR" ]; then
+                echo "DEPLOY_FALLO: el secret $NOMBRE está vacío."
+                exit 1
+              fi
+              case "$VALOR" in
+                *"'"*|*"
+            "*)
+                  echo "DEPLOY_FALLO: el secret $NOMBRE no puede tener comillas simples ni saltos de línea."
+                  exit 1
+                  ;;
+              esac
+            done
+            if [ "${#SESSION_SECRET}" -lt 32 ]; then
+              echo "DEPLOY_FALLO: SESSION_SECRET tiene que tener al menos 32 caracteres."
+              exit 1
+            fi
+
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+
+            IMAGEN="ghcr.io/$(printf '%s' "$GHCR_USERNAME" | tr '[:upper:]' '[:lower:]')/formio-web:$COMMIT"
+
+            linea() { printf "%s='%s'\n" "$1" "$2"; }
+
+            escribir_env() {
+              (
+                umask 077
+                {
+                  echo "# Generado por el workflow Deploy ($COMMIT). No editar a mano: se pisa en cada deploy."
+                  linea FORMIO_WEB_IMAGEN "$1"
+                  linea FORMIO_API_KEY "$FORMIO_API_KEY"
+                  linea SESSION_SECRET "$SESSION_SECRET"
+                } > "$DIR/.env.nuevo"
+              )
+              mv "$DIR/.env.nuevo" "$DIR/.env"
+            }
+
+            ANTERIOR=""
+            if [ -f "$DIR/.env" ]; then
+              ANTERIOR=$(sed -n "s/^FORMIO_WEB_IMAGEN='\(.*\)'$/\1/p" "$DIR/.env")
+            fi
+
+            volver() {
+              if [ -z "$ANTERIOR" ]; then
+                echo "No hay versión anterior a la que volver (primer deploy): el contenedor queda para inspeccionarlo."
+                return
+              fi
+              echo "Se vuelve a $ANTERIOR"
+              escribir_env "$ANTERIOR"
+              docker compose up -d formio-web || true
+            }
+
+            escribir_env "$IMAGEN"
+
+            if ! docker compose pull; then
+              echo "DEPLOY_FALLO: no se pudo bajar la imagen."
+              [ -n "$ANTERIOR" ] && escribir_env "$ANTERIOR"
+              exit 1
+            fi
+
+            docker compose up -d --remove-orphans
+
+            OK=0
+            for INTENTO in 1 2 3 4 5 6; do
+              sleep 5
+              CODIGO=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10 "$URL" || true)
+              if [ "$CODIGO" = "200" ]; then
+                OK=1
+                break
+              fi
+              echo "Smoke $INTENTO: $URL devolvió $CODIGO."
+            done
+
+            if [ "$OK" != "1" ]; then
+              echo "DEPLOY_FALLO: el smoke test a $URL no dio 200."
+              docker compose logs --no-color --tail 100 formio-web || true
+              volver
+              exit 1
+            fi
+
+            echo "Deploy OK: $IMAGEN"
+            docker image prune -f >/dev/null 2>&1 || true

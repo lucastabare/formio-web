@@ -1,0 +1,25 @@
+# formio-web en el VPS. Vive en /opt/formio-web junto al .env que genera el workflow de deploy
+# (docker compose lo usa para interpolar este archivo y el contenedor lo recibe como env_file).
+# nginx publica https://formio.canchayasoft.com: / → 127.0.0.1:3010 (esta web); /api, /health, /media y /descargar
+# siguen yendo a la API, MinIO y el APK (docs.md, sección 13.6).
+
+name: formio-web
+
+services:
+  formio-web:
+    image: ${FORMIO_WEB_IMAGEN:?falta FORMIO_WEB_IMAGEN en /opt/formio-web/.env}
+    container_name: formio-web
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Fijo: la API en la red interna de Docker (formio-net la crea y comparte /opt/formio).
+      API_INTERNAL_URL: http://formio-api:8080
+      TZ: America/Argentina/Cordoba
+    ports:
+      - "127.0.0.1:3010:3000"
+    networks:
+      - formio-net
+
+networks:
+  formio-net:
+    external: true
